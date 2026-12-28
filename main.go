@@ -118,6 +118,26 @@ func logRequests(next http.Handler) http.Handler {
   })
 }
 
+// allowCORS lets web pages from any origin use the API, and answers preflights.
+func allowCORS(next http.Handler) http.Handler {
+  return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    h := w.Header()
+    h.Set("Access-Control-Allow-Origin", "*")
+    h.Set("Access-Control-Expose-Headers", "*")
+
+    if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+      h.Set("Access-Control-Allow-Methods", "*")
+      // The wildcard does not cover Authorization, so it is listed explicitly
+      h.Set("Access-Control-Allow-Headers", "*, Authorization")
+      h.Set("Access-Control-Max-Age", "86400")
+      w.WriteHeader(http.StatusNoContent)
+      return
+    }
+
+    next.ServeHTTP(w, r)
+  })
+}
+
 const apiHelp = `
 API:
   GET /memory/{address}   Read one byte (200)
@@ -131,6 +151,7 @@ API:
   Addresses are 0 to 0xFFFF and values are 0 to 0xFF, written in decimal,
   0x (hex), 0b (binary) or 0o (octal). Invalid input returns 400.
   Memory starts zeroed and is lost when the server stops.
+  CORS is open to all origins.
 
 Examples:
   curl http://localhost:8080/memory/0x10
@@ -241,7 +262,7 @@ func main() {
 
   server := &http.Server{
     Addr:              addr,
-    Handler:           logRequests(mux),
+    Handler:           logRequests(allowCORS(mux)),
     ReadHeaderTimeout: 5 * time.Second,
   }
 
