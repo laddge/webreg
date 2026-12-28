@@ -37,6 +37,12 @@ Web UI:
 $ make
 ```
 
+## install
+
+```
+$ sudo make install
+```
+
 ## License
 
 MIT License
