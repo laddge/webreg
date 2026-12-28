@@ -36,3 +36,8 @@ Web UI:
 ```
 $ make
 ```
+
+## License
+
+MIT License
+[LICENSE](./LICENSE)
