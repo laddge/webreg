@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en" class="scheme-light-dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>webreg</title>
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+<style type="text/tailwindcss">
+  /* The 65536 cells are styled from here so that they need no class of their own. */
+  @layer components {
+    .row { @apply h-6 [content-visibility:auto] [contain-intrinsic-height:1.5rem]; }
+    .row span { @apply cursor-pointer rounded-xs hover:bg-sky-200 dark:hover:bg-sky-800; }
+    .row span[data-changed] { @apply bg-amber-300 font-bold text-black hover:bg-amber-400; }
+    .row input { @apply w-[2ch] bg-white text-black outline-2 outline-sky-500 aria-invalid:outline-red-500; }
+    .field { @apply rounded border border-slate-400 bg-white px-2 py-1 dark:bg-slate-800; }
+    .button { @apply cursor-pointer rounded border border-slate-400 px-3 py-1 hover:bg-slate-200 dark:hover:bg-slate-700; }
+  }
+</style>
+</head>
+<body class="flex h-dvh flex-col gap-2 bg-white p-4 font-mono text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+<form id="form" class="flex flex-wrap items-center gap-2">
+  <span>[<input id="addr" class="field mx-1" size="6" value="0x0000" aria-label="Address" required>]</span>
+  <span>= <input id="value" class="field" size="4" aria-label="Value"></span>
+  <button type="button" id="read" class="button">Read</button>
+  <button type="submit" class="button">Write</button>
+  <button type="button" id="save" class="button ml-4">Save</button>
+  <span id="unsaved"></span>
+</form>
+<div id="status" role="status" class="min-h-6"></div>
+<pre id="dump" tabindex="0" class="min-h-0 flex-1 overflow-auto font-mono leading-6"><div id="head" class="sticky top-0 z-10 bg-white text-slate-500 dark:bg-slate-900 dark:text-slate-400"></div><div id="rows"></div></pre>
+<script>
+const $ = id => document.getElementById(id);
+const hex = (n, width) => n.toString(16).toUpperCase().padStart(width, '0');
+
+// Accepts 0x (hex), 0b (binary), 0o (octal) and decimal.
+function parse(id, max) {
+  const text = $(id).value.trim();
+  const n = /^(0x[0-9a-f]+|0b[01]+|0o[0-7]+|0|[1-9][0-9]*)$/i.test(text) ? Number(text) : NaN;
+  if (!(n <= max)) throw new Error(`invalid input "${text}" (0 to 0x${hex(max, 2)})`);
+  return n;
+}
+
+// The dump shows bare hex, so cells are edited as hex with or without 0x.
+function parseCell(text) {
+  const match = /^(?:0x)?([0-9a-f]{1,2})$/i.exec(text.trim());
+  if (!match) throw new Error(`invalid input "${text}" (00 to FF)`);
+  return parseInt(match[1], 16);
+}
+
+async function request(path, options) {
+  const res = await fetch(path, { cache: 'no-store', ...options });
+  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).trim()}`);
+  return res;
+}
+
+let memory = null;   // Latest contents read from the server
+const pending = new Map(); // Unsaved edits: address -> value
+let cells = [];      // One <span> per address
+let editing = null;  // { addr, input } while a cell is being edited
+
+function build() {
+  const lines = [];
+  for (let row = 0; row < memory.length; row += 16) {
+    const values = Array.from(memory.subarray(row, row + 16), (b, i) => `<span data-addr="${row + i}">${hex(b, 2)}</span>`);
+    lines.push(`<div class="row">${hex(row, 4)}  ${values.join(' ')}</div>`);
+  }
+  $('rows').innerHTML = lines.join('');
+  cells = Array.from($('rows').querySelectorAll('span'));
+}
+
+// The value shown in the list: the unsaved edit if there is one.
+const current = addr => pending.get(addr) ?? memory[addr];
+
+function paint(addr) {
+  const cell = cells[addr];
+  const changed = pending.has(addr);
+  if (editing?.addr !== addr) cell.textContent = hex(current(addr), 2);
+  cell.toggleAttribute('data-changed', changed);
+  if (changed) cell.title = `Saved value: 0x${hex(memory[addr], 2)}`;
+  else cell.removeAttribute('title');
+}
+
+// Keep value as an unsaved edit, or drop the edit if it matches the server.
+function stage(addr, value) {
+  if (value === memory[addr]) pending.delete(addr);
+  else pending.set(addr, value);
+  paint(addr);
+  showUnsaved();
+}
+
+function showUnsaved() {
+  $('unsaved').textContent = pending.size ? `${pending.size} unsaved` : '';
+}
+
+// Reload the whole dump, keeping unsaved edits, and repaint only the cells that differ.
+async function load() {
+  const previous = memory;
+  memory = new Uint8Array(await (await request('/memory')).arrayBuffer());
+  if (!previous) {
+    build();
+    return;
+  }
+  for (let addr = 0; addr < memory.length; addr++) {
+    if (memory[addr] !== previous[addr]) stage(addr, current(addr));
+  }
+}
+
+// Reload the dump and show addr in the form.
+async function show(addr) {
+  await load();
+  $('addr').value = '0x' + hex(addr, 4);
+  $('value').value = '0x' + hex(memory[addr], 2);
+  $('status').textContent = `[0x${hex(addr, 4)}] = 0x${hex(memory[addr], 2)}`;
+}
+
+function scrollToAddr(addr) {
+  $('dump').scrollTop = Math.floor(addr / 16) * $('rows').offsetHeight / (memory.length / 16);
+}
+
+// Write one byte to the server. An edit made meanwhile stays unsaved.
+async function put(addr, value) {
+  await request('/memory/' + addr, { method: 'PUT', body: String(value) });
+  memory[addr] = value;
+  stage(addr, current(addr));
+}
+
+const fail = err => { $('status').textContent = 'Error: ' + err.message; };
+
+// Run actions one at a time, in order, and show any failure in the status line.
+let queue = Promise.resolve();
+const run = action => { queue = queue.then(action).catch(fail); };
+
+function openEditor(addr) {
+  const input = document.createElement('input');
+  input.value = hex(current(addr), 2);
+  input.maxLength = 4;
+  input.setAttribute('aria-label', `0x${hex(addr, 4)}`);
+  input.oninput = () => input.removeAttribute('aria-invalid');
+  input.onkeydown = onEditorKey;
+  input.onblur = () => {
+    if (editing?.input === input && !commit()) closeEditor();
+  };
+  editing = { addr, input };
+  cells[addr].replaceChildren(input);
+  input.focus();
+  input.select();
+}
+
+function closeEditor() {
+  const { addr } = editing;
+  editing = null; // Cleared first: removing the input fires blur
+  paint(addr);
+}
+
+// Keep the edited value as unsaved. Returns false, leaving the editor open, if it is invalid.
+function commit() {
+  const { addr, input } = editing;
+  let value;
+  try {
+    value = parseCell(input.value);
+  } catch (err) {
+    input.setAttribute('aria-invalid', 'true');
+    fail(err);
+    return false;
+  }
+  closeEditor();
+  stage(addr, value);
+  return true;
+}
+
+function onEditorKey(event) {
+  if (event.isComposing) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeEditor();
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    commit();
+  } else if (event.key === 'Tab') {
+    const next = editing.addr + (event.shiftKey ? -1 : 1);
+    if (!cells[next]) return;
+    event.preventDefault();
+    if (commit()) openEditor(next);
+  }
+}
+
+$('rows').onclick = event => {
+  const cell = event.target.closest('span[data-addr]');
+  if (!cell || event.target.tagName === 'INPUT') return;
+  if (!getSelection().isCollapsed) return; // Dragging to copy is not a click
+  openEditor(Number(cell.dataset.addr));
+};
+
+const read = () => run(async () => {
+  const addr = parse('addr', 0xFFFF);
+  await show(addr);
+  scrollToAddr(addr);
+});
+
+$('read').onclick = read;
+$('form').onsubmit = event => {
+  event.preventDefault();
+  run(async () => {
+    const addr = parse('addr', 0xFFFF);
+    const value = parse('value', 0xFF);
+    pending.delete(addr); // The form writes at once and replaces any unsaved edit
+    await put(addr, value);
+    await show(addr);
+    scrollToAddr(addr);
+  });
+};
+
+// Save in the order the edits were made. Edits that fail stay unsaved.
+$('save').onclick = () => run(async () => {
+  const edits = [...pending];
+  if (!edits.length) return;
+  for (const [addr, value] of edits) await put(addr, value);
+  $('status').textContent = `${edits.length} saved`;
+});
+
+// Ask before leaving with unsaved edits.
+window.onbeforeunload = event => {
+  if (pending.size) event.preventDefault();
+};
+
+$('head').textContent = '      ' + Array.from({ length: 16 }, (_, i) => '+' + hex(i, 1)).join(' ');
+read();
+</script>
+</body>
+</html>
